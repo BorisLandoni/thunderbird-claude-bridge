@@ -7,6 +7,12 @@
     "gecko": { "id": "claude-bridge@boris.local", "strict_min_version": "115.0", "update_url": "https://raw.githubusercontent.com/BorisLandoni/thunderbird-claude-bridge/main/updates.json" }
   },
   "background": { "scripts": ["background.js"] },
+  "experiment_apis": {
+    "bridgeMail": {
+      "schema": "api/bridgeMail/schema.json",
+      "parent": { "scopes": ["addon_parent"], "paths": [["bridgeMail"]], "script": "api/bridgeMail/implementation.js" }
+    }
+  },
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "permissions": [
     "accountsRead",
@@ -16,6 +22,7 @@
     "messagesDelete",
     "messagesTags",
     "compose",
+    "compose.save",
     "storage",
     "http://127.0.0.1/*"
   ]

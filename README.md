@@ -4,6 +4,10 @@ Estensione + server MCP locale: permette a Claude di leggere e cercare le mail d
 
 Gli allegati si scaricano con `tb_save_attachments`: finiscono in `%USERPROFILE%\.thunderbird-bridge\attachments\<id mail>\` (mai sovrascritti, nomi ripuliti). Il server e l'estensione vanno aggiornati insieme: dopo `git pull` riavvia Claude Code e aggiorna l'estensione (Strumenti -> Componenti aggiuntivi -> "Cerca aggiornamenti").
 
+Le mail nuove, le risposte e gli inoltri sono in HTML, con la firma dell'identita' (verificata dopo l'inserimento), e accettano `attachments` (percorsi di file locali, max 25 MB in totale).
+
+`tb_fetch_new_mail` scarica la posta di tutti gli account. Non esiste un comando WebExtension per farlo, quindi usa un'API "experiment" (`extension/api/bridgeMail/`): all'aggiornamento Thunderbird puo' chiedere di accettare il nuovo permesso di accesso completo; conviene poi riavviarlo.
+
 **Mai invio diretto** (le mail si inviano a mano dalla finestra di scrittura) e **mai cancellazione permanente** (solo Cestino, con conferma).
 
 ```

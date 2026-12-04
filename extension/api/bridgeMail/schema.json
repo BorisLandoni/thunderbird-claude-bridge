@@ -1,0 +1,14 @@
+[
+  {
+    "namespace": "bridgeMail",
+    "functions": [
+      {
+        "name": "getNewMail",
+        "type": "function",
+        "async": true,
+        "description": "Scarica la posta nuova da tutti gli account.",
+        "parameters": [{ "name": "waitSeconds", "type": "integer" }]
+      }
+    ]
+  }
+]

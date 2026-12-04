@@ -1,4 +1,4 @@
-// Claude Bridge: long-poll verso il server locale, esegue comandi di SOLA LETTURA.
+// Claude Bridge: long-poll verso il server locale. Legge la posta e prepara bozze: non invia mai.
 const DEFAULTS = { port: 8765, token: "" };
 const MAX_BODY_DEFAULT = 8000;
 const MAX_ATTACHMENT_DEFAULT = 50 * 1024 * 1024;
@@ -102,19 +102,95 @@ function fileToBase64(file) {
   });
 }
 
-const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-async function prependText(tab, text) {
-  const d = await browser.compose.getComposeDetails(tab.id);
-  if (d.isPlainText) {
-    await browser.compose.setComposeDetails(tab.id, { plainTextBody: text + "\n\n" + (d.plainTextBody || "") });
-  } else {
-    const block = "<div>" + esc(text).replace(/\n/g, "<br>") + "</div><br>";
-    const html = d.body || "";
-    const m = html.match(/<body[^>]*>/i);
-    const out = m ? html.replace(m[0], m[0] + block) : block + html;
-    await browser.compose.setComposeDetails(tab.id, { body: out });
+// Testo -> frammento HTML. Se contiene gia' tag HTML lo usa (solo il contenuto di <body>, se c'e').
+function toHtml(text) {
+  if (/<(p|br|div|b|i|u|a|ul|ol|li|table|span|strong|em|h[1-6]|img|body|html)\b[^>]*>/i.test(text)) {
+    const m = text.match(/<body[^>]*>([\s\S]*?)(<\/body>|$)/i);
+    return m ? m[1] : text;
   }
+  return esc(text).replace(/\r?\n/g, "<br>");
+}
+
+const QUOTED = ".moz-forward-container, blockquote[type=cite]";
+const ownSignature = (doc) => [...doc.querySelectorAll(".moz-signature")].find((e) => !e.closest(QUOTED));
+
+function parseHtml(html) {
+  return new DOMParser().parseFromString(html || "", "text/html");
+}
+
+// Mette il testo in cima al corpo e garantisce la presenza della firma dell'identita'.
+// Il corpo NON va mai passato a beginNew/beginReply: Thunderbird sostituirebbe tutto, firma compresa.
+async function writeBody(tab, text) {
+  let d = await browser.compose.getComposeDetails(tab.id);
+  const identity = d.identityId ? await browser.identities.get(d.identityId) : null;
+  const sig = ((identity && identity.signature) || "").trim();
+  let signature = sig ? "presente" : "l'identita' non ha una firma configurata in Thunderbird";
+
+  if (d.isPlainText) {
+    let body = (text ? text + "\n\n" : "") + (d.plainTextBody || "");
+    if (sig && !/^-- ?$/m.test(d.plainTextBody || "")) {
+      const plain = identity.signatureIsPlainText ? sig : stripHtml(sig);
+      body = (text ? text + "\n\n" : "") + "-- \n" + plain + "\n\n" + (d.plainTextBody || "");
+      signature = "aggiunta dal bridge";
+    }
+    await browser.compose.setComposeDetails(tab.id, { plainTextBody: body });
+  } else {
+    const doc = parseHtml(d.body);
+    if (text) {
+      const block = doc.createElement("div");
+      block.innerHTML = toHtml(text) + "<br>";
+      doc.body.insertBefore(block, doc.body.firstChild);
+    }
+    if (sig && !ownSignature(doc)) {
+      const box = doc.createElement("div");
+      box.className = "moz-signature";
+      if (identity.signatureIsPlainText) box.innerHTML = "-- <br>" + esc(sig).replace(/\r?\n/g, "<br>");
+      else box.innerHTML = parseHtml(sig).body.innerHTML;
+      // prima della citazione / del messaggio inoltrato, altrimenti in fondo
+      let quote = doc.querySelector(".moz-cite-prefix, " + QUOTED);
+      while (quote && quote.parentNode !== doc.body) quote = quote.parentNode;
+      doc.body.insertBefore(box, quote);
+      signature = "aggiunta dal bridge";
+    }
+    const doctype = doc.doctype ? "<!DOCTYPE html>" : "";
+    await browser.compose.setComposeDetails(tab.id, { body: doctype + doc.documentElement.outerHTML, deliveryFormat: "both" });
+  }
+
+  // verifica rileggendo la finestra
+  d = await browser.compose.getComposeDetails(tab.id);
+  if (sig) {
+    const ok = d.isPlainText ? /^-- ?$/m.test(d.plainTextBody || "") : Boolean(ownSignature(parseHtml(d.body)));
+    if (!ok) signature = "ATTENZIONE: firma NON trovata nella finestra, controllare a mano";
+  }
+  return { format: d.isPlainText ? "testo semplice" : "HTML", from: identity ? identity.email : null, signature };
+}
+
+// files: [{name, type, data(base64)}], preparati dal server.
+async function addFiles(tab, files) {
+  for (const f of files || []) {
+    const bytes = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
+    const file = new File([bytes], f.name, { type: f.type || "application/octet-stream" });
+    await browser.compose.addAttachment(tab.id, { file, name: f.name });
+  }
+  return (await browser.compose.listAttachments(tab.id)).map((a) => ({ name: a.name, size: a.size }));
+}
+
+async function fillCompose(tab, { text, attachments, saveOnly }) {
+  try {
+    const check = await writeBody(tab, text);
+    check.attachments = await addFiles(tab, attachments);
+    return { ...(await finishCompose(tab, saveOnly)), ...check };
+  } catch (e) {
+    throw new Error("Finestra di scrittura aperta ma incompleta (controllarla o chiuderla): " + ((e && e.message) || e));
+  }
+}
+
+async function composeDetails({ html, from }) {
+  const d = { isPlainText: !html };
+  if (from) d.identityId = await identityByEmail(from);
+  return d;
 }
 
 async function finishCompose(tab, saveOnly) {
@@ -142,7 +218,7 @@ const handlers = {
   async status() {
     const v = await browser.runtime.getBrowserInfo();
     const accs = await browser.accounts.list();
-    return { app: v.name, version: v.version, accounts: accs.length };
+    return { app: v.name, version: v.version, accounts: accs.length, bridge: browser.runtime.getManifest().version };
   },
 
   async list_accounts() {
@@ -222,27 +298,30 @@ const handlers = {
   },
 
   // Apre una finestra di scrittura precompilata (o salva solo la bozza). NON invia.
-  async create_draft({ to, cc, bcc, subject, body = "", html = true, from, saveOnly = false }) {
-    const d = { subject: subject || "" };
+  async create_draft({ to, cc, bcc, subject, body = "", html = true, from, attachments, saveOnly = false }) {
+    const d = { ...(await composeDetails({ html, from })), subject: subject || "" };
     if (to) d.to = to;
     if (cc) d.cc = cc;
     if (bcc) d.bcc = bcc;
-    if (html) { d.body = body; d.isPlainText = false; } else { d.plainTextBody = body; d.isPlainText = true; }
-    if (from) d.identityId = await identityByEmail(from);
     const tab = await browser.compose.beginNew(d);
-    return finishCompose(tab, saveOnly);
+    return fillCompose(tab, { text: body, attachments, saveOnly });
   },
 
-  async create_reply({ id, text, replyAll = false, saveOnly = false }) {
-    const tab = await browser.compose.beginReply(id, replyAll ? "replyToAll" : "replyToSender");
-    await prependText(tab, text);
-    return finishCompose(tab, saveOnly);
+  async create_reply({ id, text, replyAll = false, html = true, from, attachments, saveOnly = false }) {
+    const tab = await browser.compose.beginReply(id, replyAll ? "replyToAll" : "replyToSender", await composeDetails({ html, from }));
+    return fillCompose(tab, { text, attachments, saveOnly });
   },
 
-  async create_forward({ id, to, text = "", saveOnly = false }) {
-    const tab = await browser.compose.beginForward(id, "forwardInline", to ? { to } : undefined);
-    if (text) await prependText(tab, text);
-    return finishCompose(tab, saveOnly);
+  async create_forward({ id, to, text = "", html = true, from, attachments, saveOnly = false }) {
+    const d = await composeDetails({ html, from });
+    if (to) d.to = to;
+    const tab = await browser.compose.beginForward(id, "forwardInline", d);
+    return fillCompose(tab, { text, attachments, saveOnly });
+  },
+
+  // Scarica la posta nuova da tutti gli account (come "Scarica tutti i messaggi").
+  async fetch_new_mail({ waitSeconds = 90 }) {
+    return browser.bridgeMail.getNewMail(Math.min(Math.max(waitSeconds, 5), 150));
   },
 
   async update_messages({ ids, read, flagged, junk, addTags, removeTags }) {
@@ -280,6 +359,8 @@ const handlers = {
 
 // ---------- esecuzione comandi ----------
 const COMMAND_TIMEOUT_MS = 35000;
+// comandi lenti: il server li aspetta piu' a lungo (vedi 'timeout' in server.py)
+const SLOW_COMMANDS_MS = { fetch_new_mail: 170000, get_attachments: 110000, create_draft: 110000, create_reply: 110000, create_forward: 110000 };
 
 async function runCommand(cmd, base, headers) {
   let payload;
@@ -288,7 +369,7 @@ async function runCommand(cmd, base, headers) {
     if (!h) throw new Error("Metodo sconosciuto: " + cmd.method);
     let timer;
     const timeout = new Promise((_, rej) => {
-      timer = setTimeout(() => rej(new Error("Thunderbird troppo lento: operazione interrotta")), COMMAND_TIMEOUT_MS);
+      timer = setTimeout(() => rej(new Error("Thunderbird troppo lento: operazione interrotta")), SLOW_COMMANDS_MS[cmd.method] || COMMAND_TIMEOUT_MS);
     });
     try {
       payload = { id: cmd.id, ok: true, result: await Promise.race([h(cmd.params || {}), timeout]) };
